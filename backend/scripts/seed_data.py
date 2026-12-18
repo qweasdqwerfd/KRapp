@@ -310,11 +310,9 @@ def seed():
                 barcode_num = f"460{random.randint(100000000, 999999999)}"
 
 		checksum = sum(
-            int(digit) * (1 if i % 2 == 0 else 3)
-            for i, digit in enumerate(barcode_num)
-            )
-            
-            barcode_num += str((10 - checksum % 10) % 10)
+    		int(digit) * (1 if i % 2 == 0 else 3)
+    		for i, digit in enumerate(barcode_num)
+		)
 
 		barcode_num += str((10 - checksum % 10) % 10)
                 serial_num = f"SN-{model.vendor_code[:4]}-{random.randint(100000, 999999)}-BSTU"
