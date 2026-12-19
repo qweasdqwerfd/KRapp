@@ -566,21 +566,59 @@ class UniversalProductScraper:
     # -------------------------------------------------------------------------
     # Вспомогательные классификаторы
     # -------------------------------------------------------------------------
-    def _guess_category(self, title: str, url: str) -> str:
-        combined = (title + " " + url).lower()
-        mapping = {
-            "televisions": ["телевизор", "televizor", "tv", "qled", "oled", "led tv", "экраны"],
-            "monitors": ["монитор", "monitor", "дисплей", "display"],
-            "laptops": ["ноутбук", "laptop", "ultrabook", "нетбук"],
-            "kitchen_appliances": ["варочн", "плита", "кофемолк", "кофеварк", "чайник", "блендер", "микроволновк"],
-            "network_equipment": ["роутер", "router", "коммутатор", "switch", "маршрутизатор"],
-            "peripherals": ["мышь", "клавиатура", "гарнитура", "наушники", "принтер", "мфу"],
-            "usb_accessories": ["флеш", "flash", "usb", "кабель", "хаб", "адаптер", "переходник"]
-        }
-        for code, keywords in mapping.items():
-            if any(k in combined for k in keywords):
-                return code.upper()
-        return "GENERAL_EQUIPMENT"
+
+def _guess_category(self, title: str, url: str) -> str:
+    combined = (title + " " + url).lower()
+
+    # Сначала определяем ноутбуки.
+    # OLED в названии ноутбука не означает телевизор.
+    if any(k in combined for k in [
+        "ноутбук", "laptop", "ultrabook", "нетбук"
+    ]):
+        return "CAT-LAPTOP"
+
+    # Мониторы
+    if any(k in combined for k in [
+        "монитор", "monitor", "дисплей", "display"
+    ]):
+        return "MONITORS"
+
+    # Телевизоры. OLED сам по себе не является признаком телевизора.
+    if any(k in combined for k in [
+        "телевизор", "televizor", "smart tv", "qled", "led tv"
+    ]):
+        return "TELEVISIONS"
+
+    # Кухонная техника
+    if any(k in combined for k in [
+        "варочн", "плита", "кофемолк", "кофеварк",
+        "чайник", "блендер", "микроволновк"
+    ]):
+        return "KITCHEN_APPLIANCES"
+
+    # Сетевое оборудование
+    if any(k in combined for k in [
+        "роутер", "router", "коммутатор",
+        "switch", "маршрутизатор"
+    ]):
+        return "NETWORK_EQUIPMENT"
+
+    # Периферия
+    if any(k in combined for k in [
+        "мышь", "клавиатура", "гарнитура",
+        "наушники", "принтер", "мфу"
+    ]):
+        return "PERIPHERALS"
+
+    # USB-аксессуары
+    if any(k in combined for k in [
+        "флеш", "flash", "usb", "кабель",
+        "хаб", "адаптер", "переходник"
+    ]):
+        return "USB_ACCESSORIES"
+
+    return "GENERAL_EQUIPMENT"
+
 
     def _extract_weight(self, text: str) -> Optional[float]:
         m = re.search(r"(\d+(?:[\.,]\d+)?)\s*(?:кг|kg)\b", text, re.IGNORECASE)

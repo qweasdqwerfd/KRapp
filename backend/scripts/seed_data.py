@@ -305,21 +305,23 @@ def seed():
             for i in range(needed_items):
                 model = random.choice(models)
                 dept = random.choice(depts)
-                
+
                 # EAN-13 штрихкод (460 + 9 цифр + контрольная)
                 barcode_num = f"460{random.randint(100000000, 999999999)}"
 
-		checksum = sum(
-    		int(digit) * (1 if i % 2 == 0 else 3)
-    		for i, digit in enumerate(barcode_num)
-		)
+                checksum = sum(
+                    int(digit) * (1 if i % 2 == 0 else 3)
+                    for i, digit in enumerate(barcode_num)
+                )
 
-		barcode_num += str((10 - checksum % 10) % 10)
+                barcode_num += str((10 - checksum % 10) % 10)
+
                 serial_num = f"SN-{model.vendor_code[:4]}-{random.randint(100000, 999999)}-BSTU"
-                
+
                 mfg_date = fake.date_between(start_date="-3y", end_date="-1m")
                 item_status = random.choices(statuses, weights=status_weights)[0]
                 cost = round(random.uniform(15000.0, 180000.0), 2)
+
                 
                 item = EquipmentItem(
                     model_id=model.id,

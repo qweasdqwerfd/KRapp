@@ -36,8 +36,54 @@ async def scan_barcode_diagnostic(
         )
         .where(EquipmentItem.barcode == req.barcode)
     )
-    res = await db.execute(stmt)
+
+    # Ищем оборудование по штрихкоду.
+    # Учитываем, что EAN-13 с ведущим нулём может быть
+    # распознан сканером как 12-значный UPC-A.
+
+    barcode_value = req.barcode.strip()
+
+    equipment_stmt = (
+        select(EquipmentItem)
+        .options(
+            selectinload(EquipmentItem.model).selectinload(EquipmentModel.manufacturer),
+            selectinload(EquipmentItem.model).selectinload(EquipmentModel.category),
+            selectinload(EquipmentItem.model).selectinload(EquipmentModel.specifications)
+        )
+    )
+
+    # 1. Сначала ищем точное совпадение.
+    res = await db.execute(
+        equipment_stmt.where(EquipmentItem.barcode == barcode_value)
+    )
     item = res.scalars().first()
+
+    # 2. Если не найдено, проверяем UPC-A:
+    # 12 цифр дополняем ведущим нулём и повторяем поиск.
+    if (
+        item is None
+        and len(barcode_value) == 12
+        and barcode_value.isdigit()
+    ):
+        normalized_barcode = "0" + barcode_value
+
+        res = await db.execute(
+            equipment_stmt.where(
+                EquipmentItem.barcode == normalized_barcode
+            )
+        )
+        item = res.scalars().first()
+
+    if not item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Оборудование со штрихкодом {barcode_value} "
+                "не найдено в локальной БД. "
+                "Выполните предварительный импорт через DNS-парсер."
+            )
+        )
+
 
     if not item:
         raise HTTPException(
@@ -45,7 +91,8 @@ async def scan_barcode_diagnostic(
             detail=f"Оборудование со штрихкодом {req.barcode} не найдено в локальной БД. Выполните предварительный импорт через DNS-парсер."
         )
 
-    # Загружаем типовые неисправности для модели из базы знаний (DNS catalog)
+
+    # Загружаем типовые неисправности модели
     malfunc_stmt = (
         select(MalfunctionPattern, ModelMalfunction.occurrence_frequency_pct)
         .join(ModelMalfunction, ModelMalfunction.malfunction_id == MalfunctionPattern.id)
@@ -54,34 +101,139 @@ async def scan_barcode_diagnostic(
     mf_res = await db.execute(malfunc_stmt)
     malfunctions_with_freq = mf_res.all()
 
-    matched_list = []
-    top_critical_malfunc = None
-    for mf, freq in malfunctions_with_freq:
-        matched_list.append(
-            MalfunctionPatternOut(
-                id=mf.id,
-                code=mf.code,
-                title=mf.title,
-                symptom_description=mf.symptom_description,
-                possible_root_cause=mf.possible_root_cause,
-                criticality_level=mf.criticality_level,
-                recommended_remedy=mf.recommended_remedy,
-                occurrence_frequency_pct=freq
-            )
+    # Отдельно формируем список потенциальных неисправностей модели.
+    # Их наличие в базе НЕ означает, что поломка обнаружена.
+    matched_list = [
+        MalfunctionPatternOut(
+            id=mf.id,
+            code=mf.code,
+            title=mf.title,
+            symptom_description=mf.symptom_description,
+            possible_root_cause=mf.possible_root_cause,
+            criticality_level=mf.criticality_level,
+            recommended_remedy=mf.recommended_remedy,
+            occurrence_frequency_pct=freq
         )
-        if mf.criticality_level in ["HIGH", "CRITICAL"] and not top_critical_malfunc:
-            top_critical_malfunc = mf
+        for mf, freq in malfunctions_with_freq
+    ]
 
-    # Формируем заключение диагностики
+    # Ключевые фразы для сопоставления введённых симптомов.
+    symptom_keywords = {
+        "ERR-THRM-01": [
+            "перегрев", "перегревается", "греется",
+            "горячий", "шум вентилятора", "вентилятор шумит",
+            "троттлинг", "снижение частоты"
+        ],
+        "ERR-PWR-02": [
+            "не включается", "не запускается",
+            "не реагирует на кнопку", "нет питания",
+            "не заряжается", "короткое замыкание"
+        ],
+        "ERR-DISP-03": [
+            "артефакты", "мерцание", "мерцает",
+            "полосы", "изображение пропадает", "экран мигает"
+        ],
+        "ERR-MON-IMG-01": [
+            "нет изображения", "черный экран",
+            "экран черный", "нет сигнала",
+            "изображение пропадает"
+        ],
+        "ERR-MON-FLCK-02": [
+            "мерцание", "мерцает", "полосы",
+            "артефакты", "мигает экран"
+        ],
+        "ERR-GAS-IGN-01": [
+            "нет искры", "не поджигается",
+            "не зажигается", "нет розжига",
+            "не работает электроподжиг"
+        ],
+        "ERR-GAS-FLAME-02": [
+            "пламя гаснет", "не держит пламя",
+            "гаснет конфорка", "неустойчивое пламя",
+            "запах газа", "утечка газа"
+        ],
+        "ERR-GRD-MOTOR-01": [
+            "не включается", "не запускается",
+            "мотор гудит", "двигатель гудит",
+            "нож не вращается", "заклинило"
+        ],
+        "ERR-GRD-GRIND-02": [
+            "неравномерный помол", "плохо мелет",
+            "скрежет", "посторонний шум",
+            "сильная вибрация"
+        ]
+    }
+
+    symptom_text = (req.observed_symptoms or "").strip().lower()
+
+    # Обычное сканирование штрихкода не считается описанием поломки.
+    generic_phrases = [
+        "сканирование с мобильного терминала",
+        "плановое сканирование"
+    ]
+
+    has_actual_symptoms = (
+        bool(symptom_text)
+        and not any(phrase in symptom_text for phrase in generic_phrases)
+    )
+
+    # Ищем совпадения только среди неисправностей конкретной модели.
+    matched_pairs = []
+
+    if has_actual_symptoms:
+        for mf, freq in malfunctions_with_freq:
+            keywords = symptom_keywords.get(mf.code, [])
+
+            if any(keyword in symptom_text for keyword in keywords):
+                matched_pairs.append((mf, freq))
+
+    # Выбираем наиболее критичную совпавшую неисправность.
+    top_critical_malfunc = next(
+        (
+            mf for mf, freq in matched_pairs
+            if mf.criticality_level in ["HIGH", "CRITICAL"]
+        ),
+        None
+    )
+
+    # Формируем рекомендацию только при реальном совпадении симптомов.
     action = "NO_ACTION"
+
     if top_critical_malfunc:
         action = "URGENT_REPAIR"
-        conclusion = f"Выявлена характерная критическая неисправность: {top_critical_malfunc.title}. Рекомендовано: {top_critical_malfunc.recommended_remedy}"
-    elif matched_list:
+        conclusion = (
+            f"По введённым симптомам обнаружено совпадение "
+            f"с критичной типовой неисправностью: "
+            f"{top_critical_malfunc.title}. "
+            f"Рекомендовано: {top_critical_malfunc.recommended_remedy}"
+        )
+
+    elif matched_pairs:
         action = "PREVENTIVE_MAINTENANCE"
-        conclusion = f"Обнаружены риски типового износа ({matched_list[0].title}). Требуется плановое обслуживание."
+        first_match = matched_pairs[0][0]
+        conclusion = (
+            f"По введённым симптомам обнаружено совпадение "
+            f"с типовой неисправностью: {first_match.title}. "
+            f"Рекомендована проверка и обслуживание. "
+            f"{first_match.recommended_remedy}"
+        )
+
+    elif has_actual_symptoms:
+        conclusion = (
+            "По введённым симптомам не найдено совпадений "
+            "с шаблонами базы знаний. Это не подтверждает "
+            "полную исправность оборудования: требуется "
+            "дополнительная проверка."
+        )
+
     else:
-        conclusion = "Техническое состояние оборудования в пределах заводской нормы."
+        conclusion = (
+            "Штрихкод успешно считан. Симптомы неисправности "
+            "не указаны, поэтому фактическая диагностика "
+            "не выполнялась. Ниже приведены типовые "
+            "неисправности данной модели."
+        )
+
 
     # Сохраняем в журнал диагностики (DiagnosticLog)
     diag_log = DiagnosticLog(
@@ -92,7 +244,7 @@ async def scan_barcode_diagnostic(
         scan_timestamp=datetime.utcnow(),
         dns_source_url=req.external_marketplace_url or f"https://dns-shop.ru/product/{item.model.vendor_code.lower()}",
         observed_symptoms=req.observed_symptoms or "Плановое сканирование штрихкода мобильным терминалом",
-        matched_malfunction_id=top_critical_malfunc.id if top_critical_malfunc else (matched_list[0].id if matched_list else None),
+        matched_malfunction_id=(top_critical_malfunc.id if top_critical_malfunc else (matched_pairs[0][0].id if matched_pairs else None)),
         diagnostic_conclusion=conclusion,
         recommended_action=action
     )

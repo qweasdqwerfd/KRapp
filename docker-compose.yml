@@ -11,7 +11,6 @@ services:
       POSTGRES_PASSWORD: secure_diag_pass_2026
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./backend/scripts/init_roles.sql:/docker-entrypoint-initdb.d/01_roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U diag_admin -d equipment_diag_db"]
       interval: 5s
